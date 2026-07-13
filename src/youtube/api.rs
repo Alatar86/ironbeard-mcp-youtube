@@ -14,6 +14,55 @@ const MAX_RETRIES: u32 = 3;
 /// Base delay for exponential backoff (1s, 2s, 4s).
 const BASE_DELAY_MS: u64 = 1000;
 
+/// Default Android YouTube app version for innertube requests.
+/// YouTube deprecates old versions over time (deprecated versions get
+/// HTTP 400 "Precondition check failed"). Current values are tracked in
+/// yt-dlp's INNERTUBE_CLIENTS['android'].
+const DEFAULT_CLIENT_VERSION: &str = "21.02.35";
+
+/// Env var that overrides [`DEFAULT_CLIENT_VERSION`] without recompiling.
+const CLIENT_VERSION_ENV: &str = "YT_CLIENT_VERSION";
+
+/// Android SDK level reported in the innertube client context.
+const ANDROID_SDK_VERSION: u32 = 30;
+
+/// Android OS version reported in the client context and User-Agent.
+const ANDROID_OS_VERSION: &str = "11";
+
+/// The Android client version in effect: `YT_CLIENT_VERSION` if set and
+/// non-empty, otherwise [`DEFAULT_CLIENT_VERSION`].
+fn client_version() -> String {
+    resolve_client_version(std::env::var(CLIENT_VERSION_ENV).ok())
+}
+
+fn resolve_client_version(env_override: Option<String>) -> String {
+    match env_override {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => DEFAULT_CLIENT_VERSION.to_string(),
+    }
+}
+
+/// Android YouTube app User-Agent for the given client version.
+fn user_agent_for(version: &str) -> String {
+    format!("com.google.android.youtube/{version} (Linux; U; Android {ANDROID_OS_VERSION}) gzip")
+}
+
+/// Map a non-success player API status to an error. HTTP 400 almost always
+/// means YouTube deprecated the client version we impersonate, so point the
+/// user at the env var override instead of surfacing a bare status code.
+fn player_http_error(status: reqwest::StatusCode, version: &str) -> YouTubeError {
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        YouTubeError::ParseError(format!(
+            "Player API returned HTTP 400 — the Android client version in use ({version}) \
+             is likely outdated and deprecated by YouTube. Set the {CLIENT_VERSION_ENV} \
+             environment variable to a current version (see yt-dlp's \
+             INNERTUBE_CLIENTS['android']) to override it without recompiling."
+        ))
+    } else {
+        YouTubeError::ParseError(format!("Player API returned HTTP {status}"))
+    }
+}
+
 /// Fetch a transcript for a YouTube video.
 ///
 /// Orchestrates the full flow:
@@ -118,6 +167,7 @@ async fn fetch_player_data(
 ) -> Result<PageData, YouTubeError> {
     with_retry("Player API fetch", || async {
         let url = "https://www.youtube.com/youtubei/v1/player";
+        let version = client_version();
 
         let body = json!({
             "context": {
@@ -125,8 +175,10 @@ async fn fetch_player_data(
                     "hl": "en",
                     "gl": "US",
                     "clientName": "ANDROID",
-                    "clientVersion": "19.02.39",
-                    "androidSdkVersion": 34
+                    "clientVersion": version,
+                    "androidSdkVersion": ANDROID_SDK_VERSION,
+                    "osName": "Android",
+                    "osVersion": ANDROID_OS_VERSION
                 }
             },
             "videoId": video_id
@@ -138,19 +190,14 @@ async fn fetch_player_data(
             .client()
             .post(url)
             .header("Content-Type", "application/json")
-            .header(
-                "User-Agent",
-                "com.google.android.youtube/19.02.39 (Linux; U; Android 14) gzip",
-            )
+            .header("User-Agent", user_agent_for(&version))
             .json(&body)
             .send()
             .await?;
 
         let status = response.status();
         if !status.is_success() {
-            return Err(YouTubeError::ParseError(format!(
-                "Player API returned HTTP {status}"
-            )));
+            return Err(player_http_error(status, &version));
         }
 
         let json_text = response.text().await.map_err(|e| {
@@ -175,10 +222,7 @@ async fn fetch_transcript_xml(
         let response = client
             .client()
             .get(base_url)
-            .header(
-                "User-Agent",
-                "com.google.android.youtube/19.02.39 (Linux; U; Android 14) gzip",
-            )
+            .header("User-Agent", user_agent_for(&client_version()))
             .send()
             .await?;
 
@@ -306,6 +350,71 @@ mod tests {
         let tracks: Vec<CaptionTrack> = Vec::new();
         let result = resolve_language(Some("en"), &tracks);
         assert!(matches!(result, Err(YouTubeError::NoCaptions)));
+    }
+
+    #[test]
+    fn client_version_defaults_when_no_override() {
+        assert_eq!(resolve_client_version(None), DEFAULT_CLIENT_VERSION);
+        assert_eq!(
+            resolve_client_version(Some("  ".to_string())),
+            DEFAULT_CLIENT_VERSION
+        );
+    }
+
+    #[test]
+    fn client_version_env_override_wins() {
+        assert_eq!(
+            resolve_client_version(Some("22.10.01".to_string())),
+            "22.10.01"
+        );
+    }
+
+    #[test]
+    fn user_agent_derived_from_version() {
+        assert_eq!(
+            user_agent_for("21.02.35"),
+            "com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip"
+        );
+        assert_eq!(
+            user_agent_for("22.10.01"),
+            "com.google.android.youtube/22.10.01 (Linux; U; Android 11) gzip"
+        );
+    }
+
+    #[test]
+    fn player_http_400_mentions_outdated_client_and_env_var() {
+        let err = player_http_error(reqwest::StatusCode::BAD_REQUEST, "21.02.35");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("400"),
+            "message should mention HTTP 400: {msg}"
+        );
+        assert!(
+            msg.contains("outdated") || msg.contains("deprecated"),
+            "message should explain the client version is likely outdated: {msg}"
+        );
+        assert!(
+            msg.contains("YT_CLIENT_VERSION"),
+            "message should mention the env var override: {msg}"
+        );
+        assert!(
+            msg.contains("21.02.35"),
+            "message should include the version in use: {msg}"
+        );
+    }
+
+    #[test]
+    fn player_http_error_other_statuses_stay_generic() {
+        let err = player_http_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "21.02.35");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("500"),
+            "message should mention the status: {msg}"
+        );
+        assert!(
+            !msg.contains("YT_CLIENT_VERSION"),
+            "non-400 errors should not blame the client version: {msg}"
+        );
     }
 
     #[test]

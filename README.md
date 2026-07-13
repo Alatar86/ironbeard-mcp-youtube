@@ -167,6 +167,7 @@ We're no strangers to love You know the rules and so do I...
 | Environment Variable | Description | Default |
 |---------------------|-------------|---------|
 | `TRANSCRIPT_DIR`    | Where `.md` transcript files get saved | `~/Documents/youtube-transcripts` |
+| `YT_CLIENT_VERSION` | Android YouTube app version sent to the innertube API. Override when YouTube deprecates the built-in version (see [Troubleshooting](#troubleshooting)) | `21.02.35` |
 
 You can set this in your MCP client config:
 
@@ -273,6 +274,32 @@ cargo clippy
 
 # Build release
 cargo build --release
+```
+
+## Troubleshooting
+
+### Every fetch fails with "Player API returned HTTP 400"
+
+YouTube periodically deprecates old Android app versions, and requests
+impersonating a deprecated version get rejected with HTTP 400
+("Precondition check failed"). If every video suddenly fails this way, the
+built-in client version has likely been deprecated.
+
+Fix it without recompiling by setting `YT_CLIENT_VERSION` to a current
+Android app version — yt-dlp tracks one in
+[`INNERTUBE_CLIENTS['android']`](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/youtube/_base.py):
+
+```json
+{
+  "mcpServers": {
+    "youtube-transcript": {
+      "command": "/path/to/ironbeard-mcp-youtube",
+      "env": {
+        "YT_CLIENT_VERSION": "21.02.35"
+      }
+    }
+  }
+}
 ```
 
 ## Limitations
